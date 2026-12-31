@@ -202,7 +202,19 @@ export const NotesPage: React.FC = () => {
       ]);
 
       if (error || !data?.ok || !data?.fileId) {
+        let serverError = '';
+        if (error && 'context' in error && error.context instanceof Response) {
+          try {
+            const errBody = await error.context.clone().json();
+            if (errBody && typeof errBody.error === 'string') {
+              serverError = errBody.error;
+            }
+          } catch {
+            // ignore JSON parse failure
+          }
+        }
         const msg =
+          serverError ||
           data?.error ||
           error?.message ||
           'Upload failed. Check your Google Drive Apps Script setup.';
@@ -330,18 +342,54 @@ export const NotesPage: React.FC = () => {
   const handleDelete = async (n: NoteRecord) => {
     const ok = await confirm({
       title: 'Delete Study Note?',
-      message: `Delete "${n.title}" (${n.subject})? It will disappear from all student apps immediately.`,
+      message: `Delete "${n.title}" (${n.subject})? It will disappear from all student apps immediately and we'll move the file to Google Drive Trash (if owned by your connected Drive).`,
       confirmLabel: 'Delete Note',
       tone: 'blush',
       icon: 'trash',
     });
     if (!ok) return;
+
     const { error } = await supabase.from('notes').delete().eq('id', n.id);
     if (error) {
       await showAlert({ title: 'Delete Failed', message: error.message, tone: 'blush' });
       return;
     }
-    showToast(`Deleted "${n.title}".`);
+
+    // Best-effort: move file to Google Drive Trash when no other note references it
+    let driveNote = '';
+    if (n.drive_file_id) {
+      try {
+        const { data, error: fnErr } = await supabase.functions.invoke('upload-note-drive', {
+          body: {
+            action: 'delete',
+            fileId: n.drive_file_id,
+            noteId: n.id,
+          },
+        });
+        if (fnErr) {
+          let errMsg = fnErr.message || 'Drive cleanup failed';
+          if ('context' in fnErr && fnErr.context instanceof Response) {
+            try {
+              const errBody = await fnErr.context.clone().json();
+              if (errBody && typeof errBody.error === 'string') {
+                errMsg = errBody.error;
+              }
+            } catch {
+              // ignore JSON parse failure
+            }
+          }
+          driveNote = ` (Drive file kept: ${errMsg})`;
+        } else if (data?.skipped === 'still_referenced') {
+          driveNote = ' (Drive file kept — still used by another note.)';
+        } else if (data?.trashed) {
+          driveNote = ' & moved to Drive Trash.';
+        }
+      } catch {
+        driveNote = ' (Drive cleanup skipped.)';
+      }
+    }
+
+    showToast(`Deleted "${n.title}"${driveNote}`);
     await load();
   };
 
