@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  CheckCircle2,
   Edit3,
   ExternalLink,
   FileText,
+  Link2,
   Plus,
   Search,
   Trash2,
+  UploadCloud,
+  X,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { insertAndDispatchNotifications } from '../lib/pushHelper';
@@ -27,6 +31,14 @@ import { Badge, Button, Card, EmptyState, Input, Modal, PageLoader } from '../co
 import { ClassSelect } from '../components/ClassSelect';
 import { useDialog } from '../context/DialogContext';
 
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export const NotesPage: React.FC = () => {
   const { confirm, showAlert, toast } = useDialog();
   const [notes, setNotes] = useState<NoteRecord[]>([]);
@@ -39,6 +51,11 @@ export const NotesPage: React.FC = () => {
   const [editing, setEditing] = useState<NoteRecord | null>(null);
   const [title, setTitle] = useState('');
   const [subject, setSubject] = useState('');
+  const [sourceMode, setSourceMode] = useState<'upload' | 'link'>('upload');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
   const [driveInput, setDriveInput] = useState('');
   const [targetType, setTargetType] = useState<NoteTargetType>('all');
   const [targetBatchId, setTargetBatchId] = useState('');
@@ -89,10 +106,18 @@ export const NotesPage: React.FC = () => {
     );
   }, [studentSearch, students]);
 
+  const resetFileState = () => {
+    setSelectedFile(null);
+    setUploadedFileName(null);
+    setDragActive(false);
+  };
+
   const openCreate = () => {
     setEditing(null);
     setTitle('');
     setSubject('');
+    setSourceMode('upload');
+    resetFileState();
     setDriveInput('');
     setTargetType('all');
     setTargetBatchId('');
@@ -108,6 +133,8 @@ export const NotesPage: React.FC = () => {
     setEditing(n);
     setTitle(n.title);
     setSubject(n.subject);
+    setSourceMode('link');
+    resetFileState();
     setDriveInput(n.drive_file_id);
     setTargetType(n.target_type);
     setTargetBatchId(n.target_batch_id ?? '');
@@ -117,6 +144,58 @@ export const NotesPage: React.FC = () => {
     setVisibleUntil(n.visible_until.slice(0, 10));
     setNotifyParents(false);
     setShowModal(true);
+  };
+
+  const pickFile = async (file: File | null) => {
+    if (!file) return;
+    if (file.size === 0) {
+      await showAlert({ title: 'Empty File', message: 'Please pick a valid non-empty file.', tone: 'butter' });
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      await showAlert({
+        title: 'File Too Large',
+        message: 'Direct upload supports files up to 20 MB. For larger books, switch to "Paste Drive Link".',
+        tone: 'butter',
+      });
+      return;
+    }
+    setSelectedFile(file);
+    setUploadedFileName(null);
+    // Clear previous driveInput only when creating a new note so Save uploads the new file
+    if (!editing) setDriveInput('');
+    // Auto-fill Title from file name if blank
+    if (!title.trim()) {
+      const cleaned = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      if (cleaned) setTitle(cleaned);
+    }
+  };
+
+  const uploadFileToDrive = async (file: File): Promise<string> => {
+    setUploadingFile(true);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+
+      const { data, error } = await supabase.functions.invoke('upload-note-drive', {
+        body: formData,
+      });
+
+      if (error || !data?.ok || !data?.fileId) {
+        const msg =
+          data?.error ||
+          error?.message ||
+          'Upload failed. Check your Google Drive Apps Script setup.';
+        throw new Error(msg);
+      }
+
+      setDriveInput(String(data.fileId));
+      setUploadedFileName(String(data.name ?? file.name));
+      setSelectedFile(null);
+      return String(data.fileId);
+    } finally {
+      setUploadingFile(false);
+    }
   };
 
   const resolveRecipients = (): UserProfile[] => {
@@ -134,16 +213,45 @@ export const NotesPage: React.FC = () => {
   };
 
   const handleSave = async () => {
-    const fileId = extractGoogleDriveFileId(driveInput);
-    if (!title.trim() || !subject.trim()) return void showAlert({ title: 'Missing Details', message: 'Title and subject are required.', tone: 'butter' });
-    if (!fileId) return void showAlert({ title: 'Invalid Drive Link', message: 'Please paste a valid Google Drive sharing link or file ID.', tone: 'butter' });
-    if (!visibleUntil) return void showAlert({ title: 'Expiry Date Required', message: 'Please choose an expiry date for this note.', tone: 'butter' });
-    if (targetType === 'batch' && !targetBatchId) return void showAlert({ title: 'Select Batch', message: 'Please select a target batch.', tone: 'butter' });
-    if (targetType === 'class' && !targetClassName.trim()) return void showAlert({ title: 'Select Class', message: 'Please select a target class.', tone: 'butter' });
-    if (targetType === 'individual' && !targetStudentId) return void showAlert({ title: 'Select Student', message: 'Please select a student.', tone: 'butter' });
+    if (!title.trim() || !subject.trim()) {
+      return void showAlert({ title: 'Missing Details', message: 'Title and subject are required.', tone: 'butter' });
+    }
+    if (!visibleUntil) {
+      return void showAlert({ title: 'Expiry Date Required', message: 'Please choose an expiry date for this note.', tone: 'butter' });
+    }
+    if (targetType === 'batch' && !targetBatchId) {
+      return void showAlert({ title: 'Select Batch', message: 'Please select a target batch.', tone: 'butter' });
+    }
+    if (targetType === 'class' && !targetClassName.trim()) {
+      return void showAlert({ title: 'Select Class', message: 'Please select a target class.', tone: 'butter' });
+    }
+    if (targetType === 'individual' && !targetStudentId) {
+      return void showAlert({ title: 'Select Student', message: 'Please select a student.', tone: 'butter' });
+    }
+
+    let fileId = extractGoogleDriveFileId(driveInput);
+    if (!selectedFile && !fileId) {
+      return void showAlert({
+        title: sourceMode === 'upload' ? 'Select a PDF / File' : 'Invalid Drive Link',
+        message:
+          sourceMode === 'upload'
+            ? 'Please upload a PDF/file or switch to "Paste Drive Link".'
+            : 'Please paste a valid Google Drive sharing link or file ID.',
+        tone: 'butter',
+      });
+    }
 
     setSaving(true);
     try {
+      // Automatically upload the picked file straight to Google Drive before saving (true 2-step flow!)
+      if (selectedFile) {
+        fileId = await uploadFileToDrive(selectedFile);
+      }
+
+      if (!fileId) {
+        throw new Error('Missing Google Drive file ID after upload.');
+      }
+
       const payload = {
         title: title.trim(),
         subject: subject.trim(),
@@ -186,10 +294,14 @@ export const NotesPage: React.FC = () => {
       }
 
       setShowModal(false);
-      showToast(editing ? 'Note updated.' : 'Note shared & parents notified.');
+      showToast(editing ? 'Note updated.' : 'Uploaded to Drive & notified parents!');
       await load();
     } catch (e) {
-      await showAlert({ title: 'Save Failed', message: e instanceof Error ? e.message : 'Failed to save note', tone: 'blush' });
+      await showAlert({
+        title: 'Upload / Save Failed',
+        message: e instanceof Error ? e.message : 'Failed to save note',
+        tone: 'blush',
+      });
     } finally {
       setSaving(false);
     }
@@ -227,7 +339,7 @@ export const NotesPage: React.FC = () => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-[var(--text-muted)]">
-          Share time-limited Google Drive PDFs. Parent app enforces view-only watermarked access with screenshot blocking.
+          Upload PDFs directly to Google Drive or paste a Drive link. Parent app keeps notes view-only and watermarked.
         </p>
         <Button onClick={openCreate}>
           <Plus className="h-4 w-4" />
@@ -240,7 +352,7 @@ export const NotesPage: React.FC = () => {
           <EmptyState
             icon={<FileText className="h-6 w-6" />}
             title="No study notes shared"
-            subtitle="Paste a Google Drive link to share time-limited PDFs with targeted classes or students."
+            subtitle="Upload a PDF directly to Google Drive to share time-limited notes with classes or students."
           />
         </Card>
       ) : (
@@ -293,8 +405,10 @@ export const NotesPage: React.FC = () => {
       <Modal
         open={showModal}
         title={editing ? 'Edit Study Note' : 'Share Study Note'}
-        subtitle="Set Google Drive link to 'Anyone with link → Viewer' with download/print disabled."
-        onClose={() => setShowModal(false)}
+        subtitle="Upload directly to your Google Drive (auto sets Viewer-only & disables download) — or paste a Drive link."
+        onClose={() => {
+          if (!saving && !uploadingFile) setShowModal(false);
+        }}
         wide
       >
         <div className="space-y-4">
@@ -313,17 +427,122 @@ export const NotesPage: React.FC = () => {
             />
           </div>
 
-          <Input
-            label="Google Drive Link or File ID *"
-            value={driveInput}
-            onChange={(e) => setDriveInput(e.target.value)}
-            placeholder="https://drive.google.com/file/d/.../view"
-            hint={
-              extractGoogleDriveFileId(driveInput)
-                ? `Detected File ID: ${extractGoogleDriveFileId(driveInput)}`
-                : 'Paste full Drive sharing link or file ID'
-            }
-          />
+          {/* Source switcher: Direct Upload vs Paste Link */}
+          <div className="space-y-3 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface-alt)] p-4">
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setSourceMode('upload')}
+                className={`flex flex-1 items-center justify-center gap-2 rounded-lg border py-2 text-xs font-bold transition ${
+                  sourceMode === 'upload'
+                    ? 'border-[#5E4ED8] bg-[#5E4ED8] text-white dark:border-[#8E7CF0] dark:bg-[#8E7CF0] dark:text-[#15161E]'
+                    : 'border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                }`}
+              >
+                <UploadCloud className="h-4 w-4" />
+                Upload File to Drive
+              </button>
+              <button
+                type="button"
+                onClick={() => setSourceMode('link')}
+                className={`flex flex-1 items-center justify-center gap-2 rounded-lg border py-2 text-xs font-bold transition ${
+                  sourceMode === 'link'
+                    ? 'border-[#5E4ED8] bg-[#5E4ED8] text-white dark:border-[#8E7CF0] dark:bg-[#8E7CF0] dark:text-[#15161E]'
+                    : 'border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                }`}
+              >
+                <Link2 className="h-4 w-4" />
+                Paste Drive Link
+              </button>
+            </div>
+
+            {sourceMode === 'upload' ? (
+              selectedFile ? (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#8E7CF0] bg-[#F0EEFC]/70 px-4 py-3 dark:bg-[#2E2A4A]/70">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <FileText className="h-5 w-5 shrink-0 text-[#5E4ED8] dark:text-[#A99BF9]" />
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-bold text-[var(--text-main)]">
+                        {selectedFile.name}
+                      </p>
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        {formatFileSize(selectedFile.size)} · Will upload automatically on Save
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={saving || uploadingFile}
+                    onClick={() => setSelectedFile(null)}
+                    className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-black/10 hover:text-[var(--text-main)] disabled:opacity-40"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              ) : uploadedFileName && extractGoogleDriveFileId(driveInput) ? (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#B7E0B4] bg-[#EAF6E9] px-4 py-3 dark:border-[#3C5C3D] dark:bg-[#203122]">
+                  <div className="flex min-w-0 items-center gap-2.5 text-xs font-bold text-[#2E7330] dark:text-[#8AC985]">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span className="truncate">Uploaded: {uploadedFileName}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUploadedFileName(null);
+                      setDriveInput('');
+                    }}
+                    className="text-xs font-bold underline"
+                  >
+                    Replace
+                  </button>
+                </div>
+              ) : (
+                <label
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragActive(true);
+                  }}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragActive(false);
+                    pickFile(e.dataTransfer.files?.[0] ?? null);
+                  }}
+                  className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-7 text-center transition ${
+                    dragActive
+                      ? 'border-[#8E7CF0] bg-[#F0EEFC]/70 dark:bg-[#2E2A4A]/60'
+                      : 'border-[var(--border-strong)] bg-[var(--bg-surface)] hover:border-[#8E7CF0]'
+                  }`}
+                >
+                  <UploadCloud className="mb-2 h-7 w-7 text-[#8E7CF0]" />
+                  <span className="text-sm font-bold text-[var(--text-main)]">
+                    Drop PDF or click to choose file
+                  </span>
+                  <span className="mt-1 text-[11px] text-[var(--text-muted)]">
+                    PDF, DOC, PPT, or Image (up to 20 MB) — auto-uploaded &amp; secured in Google Drive
+                  </span>
+                  <input
+                    type="file"
+                    accept=".pdf,.doc,.docx,.ppt,.pptx,image/*"
+                    className="hidden"
+                    onChange={(e) => pickFile(e.target.files?.[0] ?? null)}
+                  />
+                </label>
+              )
+            ) : (
+              <Input
+                label="Google Drive Link or File ID *"
+                value={driveInput}
+                onChange={(e) => setDriveInput(e.target.value)}
+                placeholder="https://drive.google.com/file/d/.../view"
+                hint={
+                  extractGoogleDriveFileId(driveInput)
+                    ? `Detected File ID: ${extractGoogleDriveFileId(driveInput)}`
+                    : 'Paste full Drive sharing link or file ID (for files > 20 MB)'
+                }
+              />
+            )}
+          </div>
 
           <div className="space-y-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface-alt)] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -427,11 +646,15 @@ export const NotesPage: React.FC = () => {
           </label>
 
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="ghost" onClick={() => setShowModal(false)}>
+            <Button variant="ghost" disabled={saving || uploadingFile} onClick={() => setShowModal(false)}>
               Cancel
             </Button>
-            <Button loading={saving} onClick={handleSave}>
-              {editing ? 'Save Changes' : 'Save & Notify'}
+            <Button loading={saving || uploadingFile} onClick={handleSave}>
+              {uploadingFile
+                ? 'Uploading to Drive...'
+                : editing
+                ? 'Save Changes'
+                : 'Save & Notify'}
             </Button>
           </div>
         </div>
