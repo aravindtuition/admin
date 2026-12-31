@@ -171,15 +171,35 @@ export const NotesPage: React.FC = () => {
     }
   };
 
+  const fileToBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = result.indexOf(',');
+        resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.onerror = () => reject(new Error('Could not read the selected file.'));
+      reader.readAsDataURL(file);
+    });
+
   const uploadFileToDrive = async (file: File): Promise<string> => {
     setUploadingFile(true);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
+      const base64 = await fileToBase64(file);
 
-      const { data, error } = await supabase.functions.invoke('upload-note-drive', {
-        body: formData,
-      });
+      const { data, error } = await Promise.race([
+        supabase.functions.invoke('upload-note-drive', {
+          body: {
+            fileName: file.name || 'study-note.pdf',
+            mimeType: file.type || 'application/pdf',
+            base64,
+          },
+        }),
+        new Promise<{ data: null; error: { message: string } }>((_, reject) =>
+          setTimeout(() => reject(new Error('Upload timed out after 35s. Please check your Apps Script URL & permissions.')), 35000)
+        ),
+      ]);
 
       if (error || !data?.ok || !data?.fileId) {
         const msg =
