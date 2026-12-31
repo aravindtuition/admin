@@ -60,16 +60,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         if (!active) return;
 
-        if (profErr || !prof || prof.role !== 'admin' || !prof.is_active) {
+        // Only sign out if the server explicitly confirmed the account is missing, non-admin, or inactive.
+        // Never sign out due to transient network/timeout errors.
+        const isExplicitDeny =
+          (prof && (prof.role !== 'admin' || !prof.is_active)) ||
+          profErr?.code === 'PGRST116';
+
+        if (isExplicitDeny) {
           await supabase.auth.signOut().catch(() => {});
           setSession(null);
           setProfile(null);
           setUnreadCount(0);
           setAuthError('Access denied. This dashboard is strictly for active admins.');
-        } else {
+        } else if (prof) {
           setSession(nextSession);
           setProfile(prof as UserProfile);
           refreshUnreadCount();
+        } else {
+          // Transient fetch error — keep the persisted session alive
+          setSession(nextSession);
         }
       } catch {
         if (active) {
